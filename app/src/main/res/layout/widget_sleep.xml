@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Home-screen widgets must use an XML layout (RemoteViews); the rest of the app builds views in code. -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/w_root"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@drawable/widget_bg"
+    android:gravity="center_vertical"
+    android:orientation="horizontal"
+    android:padding="12dp">
+
+    <TextView
+        android:id="@+id/w_score"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:minWidth="64dp"
+        android:gravity="center"
+        android:textColor="#FFFFC94D"
+        android:textSize="34sp"
+        android:textStyle="bold"
+        android:text="--" />
+
+    <LinearLayout
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:layout_weight="1"
+        android:layout_marginStart="10dp"
+        android:orientation="vertical">
+
+        <TextView
+            android:id="@+id/w_dur"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:textColor="#FFF2F5FA"
+            android:textSize="20sp"
+            android:textStyle="bold"
+            android:text="Yogi Sleep" />
+
+        <TextView
+            android:id="@+id/w_times"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:textColor="#FFB8C4DA"
+            android:textSize="15sp"
+            android:maxLines="2"
+            android:text="Open the app to start" />
+    </LinearLayout>
+</LinearLayout>

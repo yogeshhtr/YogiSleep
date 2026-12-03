@@ -90,6 +90,109 @@ class EngineTest {
     }
 
     @Test
+    fun splitNightWithAnHourOnThePhoneAt1amGivesTwoSleepParts() {
+        for (seed in 1..5) {
+            // asleep 22:30, awake on the phone 01:00-02:00, asleep again until 06:30
+            val r = SleepEngine().analyze(night(seed, onset = 22 * 60 + 30, wake = 6 * 60 + 30, sessions = listOf(60 to 60)))
+            assertTrue("found (seed $seed)", r.found)
+            assertEquals("two sleep parts (seed $seed)", 2, r.segments.size)
+            val (a, b) = r.segments
+            assertNear(22 * 60 + 30, a.startMinuteOfDay, 20, "part 1 start")
+            assertNear(60, a.endMinuteOfDay, 5, "part 1 end")
+            assertNear(2 * 60, b.startMinuteOfDay, 5, "part 2 start")
+            assertNear(6 * 60 + 30, b.endMinuteOfDay, 20, "part 2 end")
+            // the night spans both parts, but the hour on the phone is not counted as sleep
+            assertEquals(a.startMinuteOfDay, r.onsetMinuteOfDay)
+            assertEquals(b.endMinuteOfDay, r.wakeMinuteOfDay)
+            assertTrue("total ${r.totalSleepMin}", r.totalSleepMin in 380..460)
+            assertTrue("time in bed ${r.timeInBedMin}", r.timeInBedMin >= r.totalSleepMin + 55)
+            assertTrue("long awakening reported", r.interruptions.any { it.lengthMin in 55..70 && abs(TimeMath.diff(it.startMinuteOfDay, 60)) <= 5 })
+            assertEquals(a.sleepMin + b.sleepMin, r.totalSleepMin)
+        }
+    }
+
+    @Test
+    fun shortFiveMinuteCheckStaysOnePart() {
+        for (seed in 1..5) {
+            val r = SleepEngine().analyze(night(seed, sessions = listOf(2 * 60 to 5)))
+            assertTrue(r.found)
+            assertEquals("one part (seed $seed)", 1, r.segments.size)
+            assertTrue("interruptions ${r.interruptions.size}", r.interruptions.size <= 1)
+            assertNear(23 * 60, r.onsetMinuteOfDay, 20, "onset")
+            assertNear(7 * 60, r.wakeMinuteOfDay, 20, "wake")
+        }
+    }
+
+    @Test
+    fun fifteenMinuteSessionIsAnAwakeningNotASplit() {
+        val r = SleepEngine().analyze(night(7, sessions = listOf(3 * 60 to 15)))
+        assertEquals(1, r.segments.size)
+        assertEquals(r.totalSleepMin, r.segments[0].sleepMin)
+    }
+
+    /** A day 11:00-20:00: phone used now and then, moving when idle, except an optional still nap. */
+    private fun day(seed: Int, nap: Pair<Int, Int>?, napStill: Float = 0.95f): List<Minute> {
+        val rnd = Random(seed)
+        return (0 until 9 * 60).map { i ->
+            val mod = 11 * 60 + i
+            when {
+                nap != null && inWin(mod, nap.first, nap.second) -> Minute(0f, false, false, napStill, mod)
+                i % 20 < 4 -> Minute(0.8f, i % 20 == 0, false, -1f, mod)            // short use every 20 min
+                else -> Minute(0f, false, false, (0.1 + 0.3 * rnd.nextDouble()).toFloat(), mod) // carried around
+            }
+        }
+    }
+
+    @Test
+    fun stillIdleAfternoonIsSuggestedAsNap() {
+        val naps = NapFinder.find(day(1, 14 * 60 to 15 * 60))
+        assertEquals(1, naps.size)
+        assertNear(14 * 60, naps[0].startMinuteOfDay, 2, "nap start")
+        assertTrue("len ${naps[0].lengthMin}", naps[0].lengthMin in 58..62)
+    }
+
+    @Test
+    fun noNapWithoutStillnessEvidence() {
+        assertTrue(NapFinder.find(day(2, null)).isEmpty())
+        assertTrue("unknown motion is not a nap", NapFinder.find(day(3, 14 * 60 to 15 * 60, napStill = -1f)).isEmpty())
+        assertTrue("moving phone is not a nap", NapFinder.find(day(4, 14 * 60 to 15 * 60, napStill = 0.3f)).isEmpty())
+    }
+
+    @Test
+    fun correctionWithTwoPartsLowersPriorInTheGap() {
+        val model = PersonalModel()
+        val at0130 = model.prior.at(90)
+        val at0400 = model.prior.at(4 * 60)
+        model.applySegments(night(5), listOf((22 * 60 + 30) to 60, (2 * 60) to (6 * 60 + 30)))
+        assertTrue("01:30 prior should fall", model.prior.at(90) < at0130 - 0.2)
+        assertTrue("04:00 prior stays high", model.prior.at(4 * 60) >= at0400 - 0.05)
+    }
+
+    @Test
+    fun sleepRegularityIndex() {
+        val a = IntArray(1200) { if (it in 300..780) 1 else 0 }
+        assertEquals(100, Analytics.sleepRegularityIndex(listOf(a, a.copyOf(), a.copyOf())))
+        val shifted = IntArray(1200) { if (it in 420..900) 1 else 0 }   // 2 h later
+        val sri = Analytics.sleepRegularityIndex(listOf(a, shifted, a, shifted))!!
+        assertTrue("sri $sri", sri in 50..90)
+        assertEquals(null, Analytics.sleepRegularityIndex(listOf(a, null, a)))
+    }
+
+    @Test
+    fun chronotypeFromFreeDays() {
+        val nights = (0L until 5L).map { summary(it, 23 * 60, 6 * 60, 420) } +
+            (5L until 7L).map { summary(it, 0, 9 * 60, 540, free = true) }   // free-day mid-sleep 04:30
+        val msf = Analytics.chronotypeMsfSc(nights)!!
+        // corrected for oversleep on free days: 04:30 - (540 - 454)/2 = about 03:47
+        assertNear(3 * 60 + 47, msf, 3, "MSFsc")
+        assertEquals("in between", Analytics.chronotypeLabel(msf))
+        assertEquals("night owl", Analytics.chronotypeLabel(7 * 60))
+        assertEquals(null, Analytics.chronotypeMsfSc(nights.filter { !it.isFreeDay }))
+        assertEquals(1.0, Analytics.correlation(listOf(1.0, 2.0, 3.0, 4.0), listOf(2.0, 4.0, 6.0, 8.0))!!, 1e-9)
+        assertEquals(2.0, Analytics.slope(listOf(1.0, 2.0, 3.0), listOf(1.0, 3.0, 5.0))!!, 1e-9)
+    }
+
+    @Test
     fun allAwakeDayUseHasNoMainSleep() {
         for (seed in 1..3) {
             val r = SleepEngine().analyze(night(seed, use = 0.3, allAwake = true))

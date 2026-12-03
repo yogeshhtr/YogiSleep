@@ -19,14 +19,14 @@ import java.io.File
 import java.util.Calendar
 
 /** Per-minute phone-usage features for one night window (18:00 -> 14:00 next day = 1200 minutes). */
-class Features(val startMs: Long, val n: Int) {
+class Features(val startMs: Long, val n: Int, val startMinute: Int = WINDOW_START_MIN) {
     val interact = FloatArray(n)       // 0..1: how much of the minute the phone was really in use
     val unlock = BooleanArray(n)       // phone unlocked in this minute
     val charging = BooleanArray(n)     // on charge (from sparse samples)
     val still = FloatArray(n) { -1f }  // -1 unknown, else 0..1 how still the phone was
     var known = false                  // we have usage data covering this window
     var coarse = false                 // Android 6-8: only app-switch events, lower confidence
-    fun minuteOfDay(i: Int): Int = (WINDOW_START_MIN + i) % 1440
+    fun minuteOfDay(i: Int): Int = (startMinute + i) % 1440
 }
 
 const val WINDOW_START_MIN = 18 * 60   // window starts 18:00
@@ -180,10 +180,20 @@ object Collector {
     }
 
     /** Builds per-minute features for the night that ends on the date of [wakeDayMs]. */
-    fun features(c: Context, wakeDayMs: Long): Features {
-        val ws = windowStart(wakeDayMs)
-        val f = Features(ws, WINDOW_LEN)
-        val we = ws + WINDOW_LEN * MIN_MS
+    fun features(c: Context, wakeDayMs: Long): Features = featuresAt(c, windowStart(wakeDayMs), WINDOW_LEN, WINDOW_START_MIN)
+
+    /** Daytime window 11:00 -> 20:00 on the date of [dayMs], used to suggest naps. */
+    fun dayFeatures(c: Context, dayMs: Long): Features {
+        val cal = Calendar.getInstance()
+        cal.timeInMillis = dayMs
+        cal.set(Calendar.HOUR_OF_DAY, 11); cal.set(Calendar.MINUTE, 0)
+        cal.set(Calendar.SECOND, 0); cal.set(Calendar.MILLISECOND, 0)
+        return featuresAt(c, cal.timeInMillis, 9 * 60, 11 * 60)
+    }
+
+    fun featuresAt(c: Context, ws: Long, len: Int, startMinute: Int): Features {
+        val f = Features(ws, len, startMinute)
+        val we = ws + len * MIN_MS
         val events = ArrayList<LongArray>()
         val ef = evFile(c)
         if (ef.exists()) ef.forEachLine { line ->

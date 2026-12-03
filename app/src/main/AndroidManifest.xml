@@ -50,6 +50,18 @@
             android:exported="false" />
 
         <receiver
+            android:name=".SleepWidget"
+            android:exported="true"
+            android:label="Last night's sleep">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/sleep_widget" />
+        </receiver>
+
+        <receiver
             android:name=".Boot"
             android:exported="true">
             <intent-filter>

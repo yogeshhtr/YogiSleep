@@ -14,6 +14,7 @@ import android.view.Gravity
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import com.yogi.sleep.engine.Analytics
 
 class MainActivity : Activity() {
     private lateinit var content: FrameLayout
@@ -180,8 +181,9 @@ class MainActivity : Activity() {
             c.addView(label("No main sleep found", 22f, C.ACCENT, true))
             c.addView(label(if (!n.known) "There was not enough phone-use history for this night (the app may not have been running yet)."
             else "The phone was in use through the night, or there was no long quiet period. If you did sleep, enter the times.", 18f))
-            c.addView(button("Enter my sleep times") { correct(n) }.lin(t = dp(12)))
+            c.addView(button("Enter my sleep times") { editParts(n) }.lin(t = dp(12)))
             page.addView(c)
+            napCard(page, n)
             return
         }
 
@@ -190,13 +192,13 @@ class MainActivity : Activity() {
         val ring = ScoreRing(this).apply { score = n.score }
         row.addView(ring.lin(dp(150), dp(150)))
         val facts = vbox().apply { setPadding(dp(14), 0, 0, 0) }
-        facts.addView(label("Slept", 16f, C.SUB))
+        facts.addView(label(if (n.split) "Slept (in ${n.parts.size} parts)" else "Slept", 16f, C.SUB))
         facts.addView(label(dur(n.sleepMin), 30f, C.TEXT, true))
         facts.addView(label("${hhmm(n.onset)}  →  ${hhmm(n.wake)}", 24f, C.ACCENT, true).lin(t = dp(6)))
         facts.addView(label(when {
-            n.interruptions == 0 -> "No interruptions"
-            n.interruptions == 1 -> "Woke once (${n.wasoMin} min)"
-            else -> "Woke ${n.interruptions} times (${n.wasoMin} min)"
+            n.interruptions == 0 -> "No awakenings"
+            n.interruptions == 1 -> "Woke once, ${dur(n.wasoMin)} awake"
+            else -> "Woke ${n.interruptions} times, ${dur(n.wasoMin)} awake"
         }, 17f, C.SUB).lin(t = dp(4)))
         row.addView(facts.lin(0, WRAP, 1f))
         top.addView(row)
@@ -207,6 +209,23 @@ class MainActivity : Activity() {
         }, 16f, if (n.confirmed || n.corrected) C.GOOD else C.SUB).lin(t = dp(8)))
         page.addView(top)
 
+        // sleep parts, one line each, with the awake time between them
+        val pc = card()
+        pc.addView(label(if (n.split) "Your sleep in parts" else "Your sleep", 20f, C.TEXT, true).lin(b = dp(4)))
+        for (line in n.partLines()) {
+            val awake = line.startsWith("Awake")
+            pc.addView(label(line, 18f, if (awake) C.USE else C.TEXT, !awake).lin(t = dp(4)))
+        }
+        val facts2 = ArrayList<String>()
+        facts2 += "Time from falling asleep to waking: ${dur(n.inBedMin)}"
+        facts2 += "Awake after first falling asleep (WASO): ${dur(n.wasoMin)}"
+        facts2 += "Sleep efficiency: ${(n.efficiency * 100).toInt()}%" + if (n.efficiency >= 0.85) " (good)" else " (85% or more is good)"
+        facts2 += "Phone use during the night: ${dur(n.nightUse)}"
+        if (n.eveUse > 0) facts2 += "Phone use from 21:00 until sleep: ${dur(n.eveUse)}"
+        if (n.napMin > 0) facts2 += "With naps, ${dur(n.sleepMin + n.napMin)} of sleep in all"
+        for (f in facts2) pc.addView(label(f, 16f, C.SUB).lin(t = dp(3)))
+        page.addView(pc)
+
         val tl = card()
         tl.addView(label("Your night", 20f, C.TEXT, true).lin(b = dp(8)))
         tl.addView(Timeline(this).apply { rec = n }.lin(MATCH, WRAP))
@@ -215,13 +234,15 @@ class MainActivity : Activity() {
         if (!n.confirmed && !n.corrected) {
             val q = card(C.CARD2)
             q.addView(label("Is this right?", 21f, C.TEXT, true))
-            q.addView(label("Your answer teaches the model your own habits.", 16f, C.SUB))
+            q.addView(label("Your answer teaches the model your own habits. You can also split or join the sleep parts.", 16f, C.SUB))
             q.addView(buttons("Yes, right" to { Brain.confirm(this, n); toast("Thank you. The model learned from this night."); show(0) },
-                "Change times" to { correct(n) }).lin(t = dp(12)))
+                "Edit parts" to { editParts(n) }).lin(t = dp(12)))
             page.addView(q)
         } else {
-            page.addView(button("Change times", C.CARD, C.TEXT) { correct(n) }.lin(l = dp(12), r = dp(12), t = dp(6), b = dp(6)))
+            page.addView(button("Edit sleep parts", C.CARD, C.TEXT) { editParts(n) }.lin(l = dp(12), r = dp(12), t = dp(6), b = dp(6)))
         }
+
+        napCard(page, n)
 
         if (n.anomaly.isNotEmpty()) {
             val a = card()
@@ -235,22 +256,82 @@ class MainActivity : Activity() {
         page.addView(ex)
     }
 
-    /** Two big time pickers: when did you fall asleep, when did you wake up. */
-    private fun correct(n: NightRec) {
-        val on0 = if (n.found) n.onset else Brain.bedtime(this)
-        val wk0 = if (n.found) n.wake else Brain.wakeTime(this)
-        val is24 = android.text.format.DateFormat.is24HourFormat(this)
-        val d1 = TimePickerDialog(this, { _, h1, m1 ->
-            val d2 = TimePickerDialog(this, { _, h2, m2 ->
-                val ok = Brain.correct(this, n, h1 * 60 + m1, h2 * 60 + m2)
-                toast(if (ok) "Saved. The model is retrained with your times." else "Those times do not fit this night (18:00 to 14:00).")
+    /** Naps of the day after this night: suggestions to confirm, confirmed ones, and "add a nap". */
+    private fun napCard(page: LinearLayout, n: NightRec) {
+        val shown = n.naps.filter { it.status != 2 }
+        val c = card()
+        c.addView(label("Naps on ${n.longDay()}", 20f, C.TEXT, true))
+        if (shown.isEmpty()) c.addView(label("No nap recorded.", 17f, C.SUB).lin(t = dp(4)))
+        for (nap in shown) {
+            c.addView(label("${hhmm(nap.start)}–${hhmm(nap.end)} (${dur(nap.len)})", 19f, C.TEXT, true).lin(t = dp(8)))
+            if (nap.status == 0) {
+                c.addView(label("Possible nap: the phone lay still and unused. Did you nap?", 16f, C.SUB))
+                c.addView(buttons("Yes, I napped" to { Brain.setNap(this, n, nap, 1); show(0) },
+                    "No" to { Brain.setNap(this, n, nap, 2); show(0) }).lin(t = dp(6)))
+            } else {
+                c.addView(button("Remove this nap", C.CARD2, C.TEXT) { Brain.setNap(this, n, nap, 2); show(0) }.lin(t = dp(6)))
+            }
+        }
+        c.addView(button("Add a nap", C.CARD2, C.ACCENT) {
+            pickTime(14 * 60, "Nap: fell asleep") { s ->
+                pickTime(s + 30, "Nap: woke up") { e ->
+                    toast(if (Brain.addNap(this, n, s, e)) "Nap saved" else "A nap should be 10 minutes to 4 hours")
+                    show(0)
+                }
+            }
+        }.lin(t = dp(10)))
+        page.addView(c)
+    }
+
+    /**
+     * Edit the night's sleep parts: change each part's times, remove a part, or add one
+     * (for example "asleep 22:30–01:00, then again 02:00–06:30"). Saving retrains the model.
+     */
+    private fun editParts(n: NightRec, start: List<Pair<Int, Int>>? = null) {
+        val list = ArrayList(start ?: if (n.found && n.parts.isNotEmpty())
+            n.parts.map { (WINDOW_START_MIN + it[0]) % 1440 to (WINDOW_START_MIN + it[1]) % 1440 }
+        else listOf(Brain.bedtime(this) to Brain.wakeTime(this)))
+        val box = vbox().apply { setPadding(dp(18), dp(8), dp(18), dp(8)) }
+        var dlg: AlertDialog? = null
+        fun reopen(l: List<Pair<Int, Int>>) { dlg?.dismiss(); editParts(n, l) }
+        box.addView(label("Times between 18:00 and 14:00. Leave a gap where you were awake.", 16f, C.SUB).lin(b = dp(8)))
+        list.forEachIndexed { k, (s, e) ->
+            box.addView(label("Sleep ${k + 1}: ${hhmm(s)} – ${hhmm(e)}", 20f, C.TEXT, true).lin(t = dp(8)))
+            box.addView(buttonsSmall(
+                "Change" to {
+                    pickTime(s, "Sleep ${k + 1}: fell asleep") { ns ->
+                        pickTime(e, "Sleep ${k + 1}: woke up") { ne ->
+                            val l = ArrayList(list); l[k] = ns to ne; reopen(l)
+                        }
+                    }
+                },
+                "Remove" to { if (list.size > 1) { val l = ArrayList(list); l.removeAt(k); reopen(l) } }
+            ).lin(t = dp(4)))
+        }
+        box.addView(button("+ Add a sleep part", C.CARD2, C.ACCENT) {
+            val lastEnd = list.lastOrNull()?.second ?: Brain.bedtime(this)
+            pickTime(lastEnd + 60, "New part: fell asleep") { ns ->
+                pickTime(ns + 120, "New part: woke up") { ne -> val l = ArrayList(list); l.add(ns to ne); reopen(l) }
+            }
+        }.lin(t = dp(14)))
+        val sv = ScrollView(this).apply { addView(box) }
+        dlg = AlertDialog.Builder(this).setTitle("Sleep parts").setView(sv)
+            .setPositiveButton("Save") { _, _ ->
+                val ok = Brain.correctParts(this, n, list)
+                toast(if (ok) "Saved. The model is retrained with your times."
+                else "These times do not fit this night (18:00 to 14:00, each part at least 10 minutes).")
                 show(0)
-            }, wk0 / 60, wk0 % 60, is24)
-            d2.setTitle("When did you wake up?")
-            d2.show()
-        }, on0 / 60, on0 % 60, is24)
-        d1.setTitle("When did you fall asleep?")
-        d1.show()
+            }
+            .setNegativeButton("Cancel", null).show()
+    }
+
+    private fun buttonsSmall(vararg items: Pair<String, () -> Unit>): LinearLayout {
+        val r = hbox()
+        items.forEachIndexed { i, (s, f) ->
+            r.addView(button(s, C.CARD2, C.TEXT) { f() }.apply { minHeight = dp(48); setPadding(dp(8), dp(8), dp(8), dp(8)) }
+                .lin(0, WRAP, 1f, l = if (i > 0) dp(8) else 0))
+        }
+        return r
     }
 
     // ---------------- Tab 2: trends ----------------
@@ -285,7 +366,18 @@ class MainActivity : Activity() {
         stat("Average sleep", dur(s.avgSleep), "over ${s.nights} nights")
         stat("Usual bedtime  →  wake", "${hhmm(s.avgOnset)}  →  ${hhmm(s.avgWake)}",
             "Bedtime varies by about ${s.bedSd} minutes")
-        stat("Regularity", "${s.regularity} / 100", "Higher means more regular sleep times")
+        val sri = s.sri
+        if (sri != null) stat("Sleep Regularity Index", "$sri / 100",
+            "How alike your sleep and wake times are from day to day. Healthy adults: about 60 to 85.")
+        else stat("Regularity", "${s.regularity} / 100", "Higher means more regular sleep times")
+        stat("Sleep efficiency", "${s.efficiency}%", "Share of the night spent asleep. 85% or more is good.")
+        stat("Awakenings", String.format(java.util.Locale.US, "%.1f a night", s.awakenings),
+            if (s.splitNights > 0) "Broken into parts on ${s.splitNights} of ${s.nights} nights" else "No split nights")
+        stat("Phone use during the night", "${dur(s.nightUse)} a night", "Between falling asleep and waking up")
+        if (s.napMin > 0) stat("Naps", dur(s.napMin), "in total over these days")
+        val ch = s.chrono
+        if (ch != null) stat("Body clock (chronotype)", Analytics.chronotypeLabel(ch).replaceFirstChar { it.uppercase() },
+            "Mid-sleep on free days, corrected for catch-up sleep: ${hhmm(ch)}")
         stat("Sleep debt (last 14 days)", dur(s.debt), if (s.debt <= 60) "Well rested" else "Try going to bed a little earlier")
         stat("Social jet lag", String.format(java.util.Locale.US, "%.1f h", s.jetLag),
             "Difference between free days and work days. Under 1 hour is good.")
@@ -316,7 +408,8 @@ class MainActivity : Activity() {
     // ---------------- Tab 4: settings ----------------
 
     private fun pickTime(cur: Int, title: String, done: (Int) -> Unit) {
-        val d = TimePickerDialog(this, { _, h, m -> done(h * 60 + m) }, cur / 60, cur % 60,
+        val t = ((cur % 1440) + 1440) % 1440
+        val d = TimePickerDialog(this, { _, h, m -> done(h * 60 + m) }, t / 60, t % 60,
             android.text.format.DateFormat.is24HourFormat(this))
         d.setTitle(title); d.show()
     }
@@ -367,7 +460,8 @@ class MainActivity : Activity() {
         r.addView(divider())
         r.addView(toggle("Morning summary", "How you slept, after you wake up", Store.bool("nMorning", true)) { Store.setBool("nMorning", it) })
         r.addView(divider())
-        r.addView(toggle("Late-night phone alert", "If you use the phone long after bedtime", Store.bool("nLate", true)) { Store.setBool("nLate", it) })
+        r.addView(toggle("Night nudges", "A gentle reminder to put the phone down when you use it in your sleep time (at most 2 a night)",
+            Store.bool("nLate", true)) { Store.setBool("nLate", it) })
         r.addView(row("Alert after", "${Store.int("lateMin", 10)} minutes of use in half an hour") {
             val opts = arrayOf(5, 10, 15, 20)
             choose("Alert after minutes of use", opts.map { "$it minutes" }.toTypedArray()) { Store.setInt("lateMin", opts[it]); show(3) }
@@ -407,6 +501,8 @@ class MainActivity : Activity() {
         val s = card()
         s.addView(toggle("Motion sensing", "A 3-second motion check every half hour at night. Helps when the phone is untouched.",
             Store.bool("motion", true)) { Store.setBool("motion", it) })
+        s.addView(toggle("Nap suggestions", "Suggest a nap when the phone lay still and unused in the daytime (you confirm it). One check an hour.",
+            Store.bool("naps", true)) { Store.setBool("naps", it); Sched.all(this) })
         s.addView(button("Usage access", C.CARD2, C.TEXT) {
             try { startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)) } catch (_: Exception) {}
         }.lin(t = dp(8)))

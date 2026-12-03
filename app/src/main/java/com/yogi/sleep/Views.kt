@@ -46,6 +46,8 @@ class Timeline(c: Context) : View(c) {
     private val p = Paint(Paint.ANTI_ALIAS_FLAG)
     private val axis = c.textPaint(14f, C.SUB).apply { textAlign = Paint.Align.CENTER }
     private val legend = c.textPaint(14f, C.SUB)
+    private val partLabel = c.textPaint(13f, C.TEXT, true).apply { textAlign = Paint.Align.CENTER }
+    private val partNum = c.textPaint(12f, C.DARKTEXT, true).apply { textAlign = Paint.Align.CENTER }
 
     override fun onMeasure(w: Int, h: Int) {
         val hh = (resources.displayMetrics.density * 150 * textScale).toInt()
@@ -93,9 +95,26 @@ class Timeline(c: Context) : View(c) {
         for (k in n.unlocks) cv.drawCircle(x(k), useTop - 1 * d + 3 * d, 2.5f * d, p)
         // onset and wake lines
         if (n.found) {
+            val parts = if (n.parts.isEmpty()) listOf(intArrayOf(n.onsetIdx, n.wakeIdx)) else n.parts
+            // awake gaps between sleep parts: hatched orange with the word "awake"
+            for (k in 1 until parts.size) {
+                val a = x(parts[k - 1][1]); val b = x(parts[k][0])
+                p.color = C.USE; p.alpha = 70
+                cv.drawRect(a, slTop, b, slBot, p)
+                p.alpha = 255
+                if (b - a > partLabel.measureText("awake") + 4 * d)
+                    cv.drawText("awake", (a + b) / 2, (slTop + slBot) / 2 + partLabel.textSize * 0.35f, partLabel)
+            }
             p.color = C.ACCENT; p.strokeWidth = 3 * d
-            cv.drawLine(x(n.onsetIdx), slTop - 4 * d, x(n.onsetIdx), slBot + 4 * d, p)
-            cv.drawLine(x(n.wakeIdx), slTop - 4 * d, x(n.wakeIdx), slBot + 4 * d, p)
+            for ((k, pt) in parts.withIndex()) {
+                cv.drawLine(x(pt[0]), slTop - 4 * d, x(pt[0]), slBot + 4 * d, p)
+                cv.drawLine(x(pt[1]), slTop - 4 * d, x(pt[1]), slBot + 4 * d, p)
+                if (parts.size > 1) {
+                    val cx = (x(pt[0]) + x(pt[1])) / 2
+                    cv.drawCircle(cx, slTop + 12 * d, 9 * d, p)
+                    cv.drawText("${k + 1}", cx, slTop + 12 * d + partNum.textSize * 0.35f, partNum)
+                }
+            }
         }
         // hour labels every 4 hours (18, 22, 02, 06, 10, 14)
         p.color = C.LINE; p.strokeWidth = 1 * d

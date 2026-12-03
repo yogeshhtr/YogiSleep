@@ -91,9 +91,18 @@ object Sched {
 
     fun inNightTicks(m: Int): Boolean = m >= 19 * 60 || m < 13 * 60
 
-    fun scheduleTick(c: Context) {
+    /**
+     * Night (19:00-13:00): every 30 min, or every 15 min while the phone is being used (it is awake then,
+     * so this costs nothing extra). Day: hourly if nap suggestions are on, else wait until 19:00.
+     */
+    fun scheduleTick(c: Context, busy: Boolean = false) {
         val m = nowMinute()
-        val at = if (inNightTicks(m)) System.currentTimeMillis() + 30 * 60_000L else nextAt(19 * 60)
+        val now = System.currentTimeMillis()
+        val at = when {
+            inNightTicks(m) -> now + (if (busy) 15 else 30) * 60_000L
+            Store.bool("naps", true) -> now + 60 * 60_000L
+            else -> nextAt(19 * 60)
+        }
         inexact(c, at, TICK, 1)
     }
 
@@ -198,12 +207,19 @@ class Alarms : BroadcastReceiver() {
         when (i.action) {
             Sched.TICK -> {
                 val r = goAsync()
-                Sched.scheduleTick(c)
+                Sched.scheduleTick(c)   // safety net; replaced below once we know if the phone is in use
+                val left = java.util.concurrent.atomic.AtomicInteger(2)
+                val doneOne: () -> Unit = { if (left.decrementAndGet() == 0) r.finish() }
                 bg {
-                    Collector.ingest(c)
-                    lateNightCheck(c)
+                    try {
+                        Collector.ingest(c)
+                        val busy = lateNightCheck(c)
+                        Sched.scheduleTick(c, busy)
+                        val m = Sched.nowMinute()
+                        if (m in 20 * 60..23 * 60 + 59) Brain.findNaps(c, System.currentTimeMillis())
+                    } finally { doneOne() }
                 }
-                Collector.sample(c) { r.finish() }
+                Collector.sample(c) { doneOne() }
             }
             Sched.WIND -> {
                 val bed = Brain.bedtime(c)
@@ -223,24 +239,39 @@ class Alarms : BroadcastReceiver() {
         }
     }
 
-    private fun lateNightCheck(c: Context) {
-        if (!Store.bool("nLate", true)) return
+    /**
+     * Gentle "put the phone down" nudges during your sleep time: at most two a night, at least 45 min apart.
+     * Returns true when the phone was used in the last 15 minutes (so the next check comes sooner).
+     */
+    private fun lateNightCheck(c: Context): Boolean {
         val m = Sched.nowMinute()
         val bed = Brain.bedtime(c)
         val wake = Brain.wakeTime(c)
         // minutes since bedtime+30, around the clock
         val after = ((m - (bed + 30)) % 1440 + 1440) % 1440
         val span = ((wake - 60 - (bed + 30)) % 1440 + 1440) % 1440
-        if (after > span) return
+        if (after > span) return false
+        val busy = Collector.recentUseMinutes(c, 15) >= 2
+        if (!Store.bool("nLate", true)) return busy
         val night = Collector.dayKey(System.currentTimeMillis() + 12 * 3600_000L)
-        if (Store.int("lateNight", 0) == night) return
+        if (Store.int("lateNight", 0) != night) { Store.setInt("lateNight", night); Store.setInt("lateN", 0) }
+        val count = Store.int("lateN", 0)
+        val now = System.currentTimeMillis()
+        if (count >= 2 || now - Store.long("lateAt", 0L) < 45 * 60_000L) return busy
         val used = Collector.recentUseMinutes(c, 30)
         if (used >= Store.int("lateMin", 10)) {
-            Store.setInt("lateNight", night)
+            Store.setInt("lateN", count + 1)
+            Store.setLong("lateAt", now)
             Store.setInt("lateCount", Store.int("lateCount", 0) + 1)
-            Sched.notify(c, 3, Sched.CH_LATE, "Late-night phone use",
-                "It is ${hhmm(m)}. You used the phone for about $used minutes in the last half hour. Putting it down now helps you sleep.")
+            val middle = m < 5 * 60 && after > 90   // woke in the night rather than not yet gone to bed
+            val text = when {
+                count >= 1 -> "Still awake at ${hhmm(m)}? Put the phone face down, out of reach. A dark, quiet room is the quickest way back to sleep."
+                middle -> "It is ${hhmm(m)}. You have been on the phone for about $used minutes. Putting it down now helps you fall asleep again."
+                else -> "It is ${hhmm(m)}, past your usual bedtime. You used the phone for about $used minutes in the last half hour. Putting it down now helps you sleep."
+            }
+            Sched.notify(c, 3, Sched.CH_LATE, if (count >= 1) "Time to rest" else "Phone at night", text)
         }
+        return busy
     }
 
     private fun morning(c: Context) {
@@ -260,7 +291,9 @@ class Alarms : BroadcastReceiver() {
         }
         if (n != null && n.found && Store.bool("nMorning", true) && Store.int("summaryDay", 0) != n.day) {
             Store.setInt("summaryDay", n.day)
-            Sched.notify(c, 4, Sched.CH_MORNING, "Last night: ${dur(n.sleepMin)} of sleep, score ${n.score}", Brain.morningText(n))
+            Sched.notify(c, 4, Sched.CH_MORNING,
+                "Last night: ${dur(n.sleepMin)} of sleep" + (if (n.split) " in ${n.parts.size} parts" else "") + ", score ${n.score}",
+                Brain.morningText(n))
         }
         val cal = Calendar.getInstance()
         if (cal.get(Calendar.DAY_OF_WEEK) == Calendar.SUNDAY && Store.bool("nWeek", true) &&

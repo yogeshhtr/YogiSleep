@@ -208,6 +208,17 @@ class PersonalModel(
         nightsLearned++
     }
 
+    /** Supervised update from several sleep parts the user entered (minute-of-day pairs, end exclusive). */
+    fun applySegments(minutes: List<Minute>, parts: List<Pair<Int, Int>>, rate: Double = 0.3) {
+        if (minutes.isEmpty() || parts.isEmpty()) return
+        val labels = DoubleArray(minutes.size) { t ->
+            if (parts.any { TimeMath.inWindow(minutes[t].minuteOfDay, it.first, it.second) }) 1.0 else 0.0
+        }
+        updateEmissions(minutes, labels, rate)
+        prior.learn(IntArray(minutes.size) { minutes[it].minuteOfDay }, labels, rate)
+        nightsLearned++
+    }
+
     private fun updateEmissions(minutes: List<Minute>, pAsleep: DoubleArray, rate: Double) {
         val r = rate.coerceIn(0.0, 1.0)
         for (s in 0..1) {
@@ -298,6 +309,11 @@ data class Interruption(val startIndex: Int, val startMinuteOfDay: Int, val leng
 
 data class Nap(val startIndex: Int, val startMinuteOfDay: Int, val lengthMin: Int)
 
+/** One continuous part of the night's sleep, [startIndex, endIndex). Short awakenings stay inside a part. */
+data class Segment(val startIndex: Int, val endIndex: Int, val startMinuteOfDay: Int, val endMinuteOfDay: Int, val sleepMin: Int) {
+    val lengthMin: Int get() = endIndex - startIndex
+}
+
 class NightResult(
     val minuteOfDay: IntArray,       // minute of day of each input index
     val states: IntArray,            // Viterbi path, 0 awake / 1 asleep
@@ -312,7 +328,8 @@ class NightResult(
     val timeInBedMin: Int,           // onset..wake span
     val efficiency: Double,          // totalSleep / span, 0..1
     val confidence: Double,          // mean posterior of the decided state inside the episode
-    val naps: List<Nap>
+    val naps: List<Nap>,
+    val segments: List<Segment> = emptyList()  // sleep parts of the night (2+ when sleep was split)
 ) {
     /** Converts to a compact record for [Analytics]. Null if no main sleep was found. */
     fun toSummary(epochDay: Long, isFreeDay: Boolean): NightSummary? =
@@ -417,20 +434,29 @@ class SleepEngine(val model: PersonalModel = PersonalModel()) {
     private fun postProcess(mod: IntArray, path: IntArray, post: DoubleArray): NightResult {
         val n = path.size
         val sleepRuns = runs(path, ASLEEP, 0, n)
-        // Merge asleep runs separated by short awake gaps into candidate episodes.
-        val merged = ArrayList<IntArray>()
+        // 1. Sleep parts: asleep runs joined across short awakenings (< SEGMENT_GAP_MIN).
+        val parts = ArrayList<IntArray>()
         for (r in sleepRuns) {
-            val last = merged.lastOrNull()
-            if (last != null && r[0] - last[1] <= MERGE_GAP_MIN) last[1] = r[1] else merged.add(intArrayOf(r[0], r[1]))
+            val last = parts.lastOrNull()
+            if (last != null && r[0] - last[1] < SEGMENT_GAP_MIN) last[1] = r[1] else parts.add(intArrayOf(r[0], r[1]))
         }
-        val main = merged.maxByOrNull { it[1] - it[0] }
+        val real = parts.filter { it[1] - it[0] >= MIN_SEGMENT_MIN }
+        // 2. A night = parts chained across awake gaps up to MAX_SPLIT_GAP_MIN (e.g. 1 h on the phone at 1 am).
+        val chains = ArrayList<MutableList<IntArray>>()
+        for (p in real) {
+            val last = chains.lastOrNull()
+            if (last != null && p[0] - last.last()[1] <= MAX_SPLIT_GAP_MIN) last.add(p) else chains.add(mutableListOf(p))
+        }
+        fun asleepIn(a: Int, b: Int): Int { var k = 0; for (t in a until b) if (path[t] == ASLEEP) k++; return k }
+        val main = chains.maxByOrNull { ch -> ch.sumOf { asleepIn(it[0], it[1]) } }
         val naps = ArrayList<Nap>()
-        if (main == null || main[1] - main[0] < MIN_MAIN_SLEEP_MIN) {
+        if (main == null || main.sumOf { asleepIn(it[0], it[1]) } < MIN_MAIN_SLEEP_MIN) {
             collectNaps(sleepRuns, mod, -1, -1, naps)
             return emptyResult(mod, path, post, naps)
         }
-        val start = main[0]
-        val end = main[1]
+        val start = main.first()[0]
+        val end = main.last()[1]
+        val segments = main.map { Segment(it[0], it[1], mod[it[0]], TimeMath.wrap(mod[it[1] - 1] + 1), asleepIn(it[0], it[1])) }
         val interruptions = runs(path, AWAKE, start, end)
             .filter { it[1] - it[0] >= MIN_INTERRUPTION_MIN }
             .map { Interruption(it[0], mod[it[0]], it[1] - it[0]) }
@@ -444,7 +470,7 @@ class SleepEngine(val model: PersonalModel = PersonalModel()) {
         collectNaps(sleepRuns, mod, start, end, naps)
         return NightResult(
             mod, path, post, true, start, end, mod[start], TimeMath.wrap(mod[end - 1] + 1),
-            interruptions, asleep, span, asleep.toDouble() / span, conf / span, naps
+            interruptions, asleep, span, asleep.toDouble() / span, conf / span, naps, segments
         )
     }
 
@@ -481,7 +507,9 @@ class SleepEngine(val model: PersonalModel = PersonalModel()) {
 
     companion object {
         const val LAMBDA = 0.3
-        const val MERGE_GAP_MIN = 45
+        const val SEGMENT_GAP_MIN = 30       // awake shorter than this = brief awakening inside a sleep part
+        const val MIN_SEGMENT_MIN = 30       // shorter asleep blocks are not counted as their own part
+        const val MAX_SPLIT_GAP_MIN = 240    // awake up to 4 h between parts still belongs to the same night
         const val MIN_MAIN_SLEEP_MIN = 90
         const val MIN_INTERRUPTION_MIN = 3
         const val NAP_MIN_MIN = 20
@@ -676,6 +704,81 @@ object Analytics {
         return if (best >= 0) best else TimeMath.wrap(targetWakeMin)
     }
 
+    /**
+     * Sleep Regularity Index (Phillips et al. 2017): the chance of being in the same state
+     * (asleep/awake) at the same clock minute on consecutive days, scaled to -100..100.
+     * [days] are per-minute states (0/1) of consecutive nights on the same clock window; null = missing.
+     * Returns null when fewer than 2 consecutive pairs with data exist.
+     */
+    fun sleepRegularityIndex(days: List<IntArray?>): Int? {
+        var same = 0L
+        var total = 0L
+        var pairs = 0
+        for (d in 0 until days.size - 1) {
+            val a = days[d] ?: continue
+            val b = days[d + 1] ?: continue
+            val n = min(a.size, b.size)
+            if (n == 0) continue
+            pairs++
+            for (t in 0 until n) { total++; if (a[t] == b[t]) same++ }
+        }
+        if (pairs < 2 || total == 0L) return null
+        return (200.0 * same / total - 100.0).roundToInt().coerceIn(-100, 100)
+    }
+
+    /**
+     * Chronotype after the Munich ChronoType Questionnaire (Roenneberg 2004): mid-sleep on free
+     * days, corrected for sleep debt built up on work days. Minute of day, or null without
+     * both free and work nights.
+     */
+    fun chronotypeMsfSc(nights: List<NightSummary>): Int? {
+        val free = nights.filter { it.isFreeDay }
+        val work = nights.filter { !it.isFreeDay }
+        if (free.isEmpty() || work.isEmpty()) return null
+        val msf = TimeMath.circularMean(free.map { it.midpointMin }) ?: return null
+        val sdf = free.map { it.durationMin }.average()
+        val sdw = work.map { it.durationMin }.average()
+        val week = (5.0 * sdw + 2.0 * sdf) / 7.0
+        val corr = if (sdf > sdw) (sdf - week) / 2.0 else 0.0
+        return TimeMath.wrap(msf - corr.roundToInt())
+    }
+
+    /** Plain label for a corrected mid-sleep time. */
+    fun chronotypeLabel(msfScMin: Int): String {
+        val h = TimeMath.diff(msfScMin, 0) / 60.0   // hours after midnight (negative = before)
+        return when {
+            h < 2.5 -> "early bird"
+            h < 3.5 -> "slightly early"
+            h <= 4.5 -> "in between"
+            h <= 5.5 -> "slightly late"
+            else -> "night owl"
+        }
+    }
+
+    /** Pearson correlation of two equal-length series; null if too short or flat. */
+    fun correlation(x: List<Double>, y: List<Double>): Double? {
+        val n = min(x.size, y.size)
+        if (n < 4) return null
+        val mx = x.take(n).average(); val my = y.take(n).average()
+        var sxy = 0.0; var sxx = 0.0; var syy = 0.0
+        for (i in 0 until n) {
+            val dx = x[i] - mx; val dy = y[i] - my
+            sxy += dx * dy; sxx += dx * dx; syy += dy * dy
+        }
+        if (sxx <= 1e-9 || syy <= 1e-9) return null
+        return sxy / sqrt(sxx * syy)
+    }
+
+    /** Least-squares slope of y against x (y units per x unit); null if x is flat. */
+    fun slope(x: List<Double>, y: List<Double>): Double? {
+        val n = min(x.size, y.size)
+        if (n < 3) return null
+        val mx = x.take(n).average(); val my = y.take(n).average()
+        var sxy = 0.0; var sxx = 0.0
+        for (i in 0 until n) { sxy += (x[i] - mx) * (y[i] - my); sxx += (x[i] - mx) * (x[i] - mx) }
+        return if (sxx <= 1e-9) null else sxy / sxx
+    }
+
     // --- helpers ---
 
     private fun holt(xs: List<Double>, alpha: Double, beta: Double): Double {
@@ -701,5 +804,42 @@ object Analytics {
         val med = median(values)
         val mad = median(values.map { abs(it - med) }) * 1.4826
         return (x - med) / max(mad, floor)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Daytime naps. The phone alone cannot tell a nap from a phone left on a table, so this only
+// SUGGESTS naps (the user confirms): an idle phone for 30-180 min in the daytime with motion
+// samples showing it lay completely still, or on charge and still.
+// ---------------------------------------------------------------------------------------------
+
+object NapFinder {
+    /** Possible naps in [minutes] between [fromMin] and [toMin] (minute of day). */
+    fun find(
+        minutes: List<Minute>, fromMin: Int = 11 * 60, toMin: Int = 20 * 60,
+        minLen: Int = 30, maxLen: Int = 180
+    ): List<Nap> {
+        val out = ArrayList<Nap>()
+        var i = 0
+        val n = minutes.size
+        // idle = not used, not unlocked, and not measured as moving (unknown motion is allowed inside a run)
+        fun idle(m: Minute) = m.interact < 0.05f && !m.unlock && !(m.still >= 0f && m.still < 0.5f) &&
+            TimeMath.inWindow(m.minuteOfDay, fromMin, toMin)
+        while (i < n) {
+            if (!idle(minutes[i])) { i++; continue }
+            var j = i
+            while (j < n && idle(minutes[j])) j++
+            val len = j - i
+            if (len in minLen..maxLen) {
+                var known = 0; var still = 0; var moving = 0
+                for (t in i until j) {
+                    val s = minutes[t].still
+                    if (s >= 0f) { known++; if (s >= 0.8f) still++; if (s < 0.5f) moving++ }
+                }
+                if (known >= 5 && moving == 0 && still >= known * 0.9) out.add(Nap(i, minutes[i].minuteOfDay, len))
+            }
+            i = j
+        }
+        return out
     }
 }
